@@ -4,7 +4,6 @@
 //
 // Variables de entorno del proyecto en Netlify:
 //   CLAVE_EQUIPO       → la clave que comparte el equipo (ver y cambiar todo)
-//   ANTHROPIC_API_KEY  → para el asistente de IA (opcional: sin ella, la IA queda desactivada)
 import type { Config, Context } from "@netlify/functions";
 
 import { COLECCIONES, type Col, almacen, autorizado, leerTodo } from "../lib/comun.mts";
@@ -41,7 +40,7 @@ export default async (req: Request, _context: Context) => {
     if (req.method === "GET" && ruta === "/api/datos") {
       const datos = await leerTodo(COLECCIONES);
       return Response.json(
-        { ...datos, ia: !!Netlify.env.get("ANTHROPIC_API_KEY") },
+        datos,
         { headers: { "cache-control": "no-store" } },
       );
     }

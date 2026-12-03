@@ -59,7 +59,6 @@ function md(txt) {
 // ---------- estado ----------
 const COLS = ["personas", "partidos", "entrenos", "tareas", "ideas", "contactos", "archivos"];
 let D = Object.fromEntries(COLS.map((c) => [c, []]));
-let IA = false;
 let clave = ls.get("rl-clave", "");
 let yoId = ls.get("rl-yo", "");
 const yo = () => D.personas.find((p) => p.id === yoId);
@@ -78,7 +77,7 @@ async function api(ruta, opts = {}) {
 }
 async function cargar() {
   const r = await api("/api/datos"); if (!r.ok) throw new Error("datos");
-  const j = await r.json(); IA = !!j.ia; for (const c of COLS) D[c] = j[c] || [];
+  const j = await r.json(); for (const c of COLS) D[c] = j[c] || [];
   asegurarEquipo();
   asegurarCalendarios();
   asegurarVideos();
@@ -179,7 +178,16 @@ let limpiar = null; // función de limpieza de la vista actual
 function ruta() { const h = location.hash.replace(/^#\/?/, "") || "inicio"; const [r, id] = h.split("/"); return { r, id }; }
 function titulo(t) { $("#topTit").textContent = t || ""; }
 
+let hayCambios = null; // si hay un editor abierto: función que dice si tiene cambios sin guardar
+let hashActual = location.hash || "#/inicio", rutaAnterior = "";
+// Vuelve a la página de la que se venía (o a la indicada si no hay).
+function volver(porDefecto = "#/inicio") {
+  const destino = rutaAnterior && !/\/nueva$/.test(rutaAnterior) && rutaAnterior !== location.hash ? rutaAnterior : porDefecto;
+  location.hash = destino;
+}
+
 async function render() {
+  hayCambios = null;
   if (limpiar) { limpiar(); limpiar = null; }
   $("#nav").hidden = true; $("#btnYo").hidden = true;
   if (!clave) return vistaLogin();
@@ -192,11 +200,17 @@ async function render() {
   const { r, id } = ruta();
   const base = { tarea: "tareas", idea: "ideas", partido: "mas", partidos: "mas", contactos: "mas", archivos: "mas", equipo: "mas", sincronizar: "mas", instalar: "mas", entrenos: "mas" }[r] || r;
   $$("#nav a").forEach((a) => (a.dataset.r === base ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
-  const V = { inicio: vistaInicio, calendario: vistaCalendario, tareas: vistaTareas, tarea: vistaTarea, ideas: vistaIdeas, idea: vistaIdea, asistente: vistaAsistente, mas: vistaMas, partidos: vistaPartidos, partido: vistaPartido, contactos: vistaContactos, archivos: vistaArchivos, equipo: vistaEquipo, sincronizar: vistaSincronizar, instalar: vistaInstalar, entrenos: vistaEntrenos };
+  const V = { inicio: vistaInicio, calendario: vistaCalendario, tareas: vistaTareas, tarea: vistaTarea, ideas: vistaIdeas, idea: vistaIdea, mas: vistaMas, partidos: vistaPartidos, partido: vistaPartido, contactos: vistaContactos, archivos: vistaArchivos, equipo: vistaEquipo, sincronizar: vistaSincronizar, instalar: vistaInstalar, entrenos: vistaEntrenos };
   (V[r] || vistaInicio)(id);
   window.scrollTo(0, 0);
 }
-window.addEventListener("hashchange", render);
+window.addEventListener("hashchange", () => {
+  // Si se sale de un editor con cambios sin guardar, se pregunta antes.
+  if (hayCambios && hayCambios() && !confirm("Tienes cambios sin guardar. ¿Salir sin guardar?")) { history.replaceState(null, "", hashActual); return; }
+  rutaAnterior = hashActual; hashActual = location.hash || "#/inicio";
+  render();
+});
+window.addEventListener("beforeunload", (e) => { if (hayCambios && hayCambios()) { e.preventDefault(); e.returnValue = ""; } });
 $("#btnYo").addEventListener("click", () => (location.hash = "#/mas"));
 
 // ---------- acceso ----------
@@ -300,7 +314,7 @@ function vistaInicio() {
     $$("[data-dia]").forEach((b) => b.addEventListener("click", () => { inicioEstado.dia = b.dataset.dia; const x = $("#tira").scrollLeft; pinta(); $("#tira").scrollLeft = x; }));
     $$("[data-quien]").forEach((b) => b.addEventListener("click", () => { inicioEstado.quien = b.dataset.quien; ls.set("rl-inicio", { quien: inicioEstado.quien }); const y = scrollY; pinta(); scrollTo(0, y); }));
     $("#anadirDia").addEventListener("click", () => menuAnadir(inicioEstado.dia));
-    $("#nuevaT").addEventListener("click", () => { const asig = persona(inicioEstado.quien) ? [inicioEstado.quien] : [yoId]; const id = crear("tareas", { titulo: "", estado: "pendiente", asignados: asig }); location.hash = `#/tarea/${id}`; });
+    $("#nuevaT").addEventListener("click", () => nuevaTarea({ asignados: persona(inicioEstado.quien) ? [inicioEstado.quien] : [yoId] }));
     enganchaTareas(app); enganchaEventos(app, delDia);
   };
   pinta();
@@ -374,7 +388,7 @@ function menuAnadir(dia) {
     <button data-a="partido"><span class="ico t-partido">🏑</span><span>Partido<small>OK Liga, Copa del Rey, Champions…</small></span></button>
     <button data-a="entreno"><span class="ico t-entreno">⏱️</span><span>Entreno<small>Uno o varios recurrentes</small></span></button>
   </div><button class="btn ghost" data-cerrar>Cancelar</button>`, (m) => {
-    $("[data-a=tarea]", m).addEventListener("click", () => { const id = crear("tareas", { titulo: "", estado: "pendiente", asignados: [yoId], fecha: dia }); cerrarModal(); location.hash = `#/tarea/${id}`; });
+    $("[data-a=tarea]", m).addEventListener("click", () => { cerrarModal(); nuevaTarea({ fecha: dia }); });
     $("[data-a=partido]", m).addEventListener("click", () => formPartido({ fecha: dia + "T18:00", casa: true, competicion: "OK Liga" }));
     $("[data-a=entreno]", m).addEventListener("click", () => formEntreno({ fecha: dia + "T20:00", duracion: 90 }));
   });
@@ -427,133 +441,148 @@ function vistaTareas() {
       ${grupo("hecho", hechas, 15)}
       ${ts.length ? "" : `<div class="vacio" style="margin-top:16px">No hay tareas aquí.</div>`}`;
     $$("[data-quien]").forEach((b) => b.addEventListener("click", () => { tareaEstado.quien = b.dataset.quien; ls.set("rl-tareas", tareaEstado); pinta(); }));
-    $("#nueva").addEventListener("click", () => { const id = crear("tareas", { titulo: "", estado: "pendiente", asignados: [yoId] }); location.hash = `#/tarea/${id}`; });
+    $("#nueva").addEventListener("click", () => nuevaTarea(persona(tareaEstado.quien) ? { asignados: [tareaEstado.quien] } : {}));
     enganchaTareas(app);
   };
   pinta();
 }
 
-// Editor de página (tarea o idea), al estilo Notion: título, propiedades, cuerpo con Markdown, checklist e IA.
+// Editor de tarea o idea. Se trabaja sobre un borrador: nada se guarda hasta pulsar «Guardar».
+let nuevoBorrador = {}; // valores iniciales para la próxima tarea/idea nueva
+function nuevaTarea(def = {}) { nuevoBorrador.tareas = { estado: "pendiente", asignados: [yoId], prioridad: "normal", ...def }; location.hash = "#/tarea/nueva"; }
+function nuevaIdea(def = {}) { nuevoBorrador.ideas = { estado: "idea", autor: yoId, ...def }; location.hash = "#/idea/nueva"; }
+
 function selPersonas(nombre, sel = []) {
   return `<div class="pick">${D.personas.map((p) => `<label><input type="checkbox" name="${nombre}" value="${p.id}" ${sel.includes(p.id) ? "checked" : ""}>${av(p)} ${esc(p.nombre.split(" ")[0])}</label>`).join("")}</div>`;
 }
 function opcionesPartido(sel) {
-  const ps = D.partidos.slice().sort((a, b) => (a.fecha || "").localeCompare(b.fecha || ""));
-  return `<option value="">—</option>` + ps.map((p) => `<option value="${p.id}" ${p.id === sel ? "selected" : ""}>${esc(fechaCorta(p.fecha).split(" · ")[0])} · ${esc(vsTxt(p))}</option>`).join("");
+  const ps = D.partidos.slice().sort((a, b) => (a.fecha || "9999").localeCompare(b.fecha || "9999"));
+  return `<option value="">Ninguno</option>` + ps.map((p) => `<option value="${p.id}" ${p.id === sel ? "selected" : ""}>${esc(fechaCorta(p.fecha).split(" · ")[0] || "Sin fecha")} · ${esc(vsTxt(p))}</option>`).join("");
 }
-function campoFecha(valor = "") {
-  return `<span class="row" style="gap:4px;flex-wrap:nowrap"><input type="date" data-fd value="${esc(valor.slice(0, 10))}"><input type="time" data-fh value="${esc(hora(valor))}" style="max-width:96px"></span>`;
+// Día + hora con caja visible y texto de ayuda cuando están vacíos.
+function campoFechaHora(valor = "") {
+  return `<div class="dos">
+    <label class="f">Día<span class="fh"><input class="inp" type="date" data-fd value="${esc((valor || "").slice(0, 10))}"><span class="ph">Elegir día</span></span></label>
+    <label class="f">Hora<span class="fh"><input class="inp" type="time" data-fh value="${esc(hora(valor))}"><span class="ph">Opcional</span></span></label>
+  </div>`;
 }
 const leeFecha = (el) => { const d = $("[data-fd]", el).value; const h = $("[data-fh]", el).value; return d ? (h ? `${d}T${h}` : d) : ""; };
+// Marca los campos de fecha/hora rellenos para ocultar su texto de ayuda.
+function prepararFechas(root) {
+  $$(".fh input", root).forEach((i) => {
+    const marca = () => i.parentElement.classList.toggle("lleno", !!i.value);
+    marca(); i.addEventListener("input", marca); i.addEventListener("change", marca);
+  });
+}
 
 function vistaTarea(id) { editorPagina("tareas", id); }
 function vistaIdea(id) { editorPagina("ideas", id); }
 function editorPagina(col, id) {
-  const doc = D[col].find((x) => x.id === id);
-  if (!doc) { app.innerHTML = `<div class="vacio">No existe (o se ha borrado). <a href="#/${col}">Volver</a></div>`; return; }
-  const esTarea = col === "tareas"; titulo(esTarea ? "Tarea" : "Idea");
+  const esTarea = col === "tareas";
+  const esNuevo = id === "nueva";
+  const original = esNuevo ? (nuevoBorrador[col] || (esTarea ? { estado: "pendiente", asignados: [yoId] } : { estado: "idea", autor: yoId })) : D[col].find((x) => x.id === id);
+  if (!original) { app.innerHTML = `<div class="vacio">No existe (o se ha borrado). <a href="#/${col}">Volver</a></div>`; return; }
+  delete nuevoBorrador[col];
+  const b = JSON.parse(JSON.stringify(original)); // borrador
+  b.checklist = b.checklist || [];
   const campoTexto = esTarea ? "descripcion" : "cuerpo";
+  const nombre = esTarea ? "tarea" : "idea";
   const REDES = ["Instagram", "TikTok", "X", "YouTube", "Facebook", "Web", "WhatsApp"];
   const EST_I = { idea: "💡 Idea", desarrollo: "🛠️ En desarrollo", aprobada: "👍 Aprobada", publicada: "✅ Publicada", descartada: "🗑️ Descartada" };
-  let editando = !doc[campoTexto];
-  app.innerHTML = `<div class="pagina">
-    <div class="between"><a class="btn sm ghost" href="#/${col}">‹ ${esTarea ? "Tareas" : "Ideas"}</a><span class="guardado" id="guardado"></span></div>
-    <textarea class="pag-tit" id="tit" rows="1" placeholder="${esTarea ? "¿Qué hay que hacer?" : "Título de la idea"}">${esc(doc.titulo || "")}</textarea>
-    <div class="props">
-      <div class="prop"><span>Estado</span><select id="pEstado">${Object.entries(esTarea ? ESTADOS_T : EST_I).map(([k, v]) => `<option value="${k}" ${(doc.estado || (esTarea ? "pendiente" : "idea")) === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
-      ${esTarea ? `<div class="prop"><span>Quién</span>${selPersonas("asig", doc.asignados || [])}</div>
-      <div class="prop"><span>Fecha</span><span id="pFecha">${campoFecha(doc.fecha || "")}</span></div>
-      <div class="prop"><span>Prioridad</span><select id="pPrio">${["baja", "normal", "alta"].map((p) => `<option ${(doc.prioridad || "normal") === p ? "selected" : ""}>${p}</option>`).join("")}</select></div>`
-      : `<div class="prop"><span>Redes</span><div class="pick">${REDES.map((r) => `<label><input type="checkbox" name="redes" value="${r}" ${(doc.redes || []).includes(r) ? "checked" : ""}>${r}</label>`).join("")}</div></div>
-      <div class="prop"><span>De</span><select id="pAutor"><option value="">—</option>${D.personas.map((p) => `<option value="${p.id}" ${p.id === (doc.autor || doc.creadoPor) ? "selected" : ""}>${esc(p.nombre)}</option>`).join("")}</select></div>`}
-      <div class="prop"><span>Partido</span><select id="pPartido">${opcionesPartido(doc.partidoId)}</select></div>
-    </div>
-    <div class="between"><h3>${esTarea ? "Explicación" : "Desarrollo"}</h3><span class="row"><button class="btn sm" id="tEdit"></button>${IA ? `<button class="btn sm ia" id="iaDes">✨ Desarrollar con IA</button>` : ""}</span></div>
-    <div id="cuerpoBox"></div>
-    <div id="iaBox"></div>
-    ${esTarea ? `<div><div class="between"><h3>Checklist</h3><button class="btn sm" id="ckAdd">+ Paso</button></div><div class="checklist" id="ck" style="margin-top:6px"></div></div>` : ""}
-    <div class="pie" style="margin-top:10px">
-      ${esTarea ? "" : `<button class="btn" id="aTarea">➜ Convertir en tarea</button>`}
-      ${doc.ideaId && D.ideas.find((i) => i.id === doc.ideaId) ? `<a class="btn sm" href="#/idea/${doc.ideaId}">💡 Ver idea original</a>` : ""}
-      <button class="btn danger" id="borrar">Borrar</button>
-    </div>
-    <p class="muted small">${doc.creadoPor && persona(doc.creadoPor) ? `Creado por ${esc(persona(doc.creadoPor).nombre)}` : ""}${doc.creado ? ` · ${esc(fechaCorta(doc.creado.slice(0, 10)))}` : ""}</p>
-  </div>`;
+  titulo(esNuevo ? `Nueva ${nombre}` : esTarea ? "Tarea" : "Idea");
 
-  const guarda = (data) => guardar(col, id, data);
-  const tit = $("#tit"); const ajusta = () => { tit.style.height = "auto"; tit.style.height = tit.scrollHeight + "px"; }; ajusta();
-  tit.addEventListener("input", () => { ajusta(); guardaTit(); });
-  const guardaTit = debounce(() => guarda({ titulo: tit.value.trim() }), 500);
-  if (!doc.titulo) tit.focus();
-  $("#pEstado").addEventListener("change", (e) => guarda({ estado: e.target.value, ...(e.target.value === "hecho" ? { hechoPor: yoId, hechoEn: new Date().toISOString() } : {}) }));
-  $("#pPartido").addEventListener("change", (e) => guarda({ partidoId: e.target.value }));
-  if (esTarea) {
-    $$("input[name=asig]").forEach((i) => i.addEventListener("change", () => guarda({ asignados: $$("input[name=asig]:checked").map((x) => x.value) })));
-    $$("#pFecha input").forEach((i) => i.addEventListener("change", () => guarda({ fecha: leeFecha($("#pFecha")) })));
-    $("#pPrio").addEventListener("change", (e) => guarda({ prioridad: e.target.value }));
-  } else {
-    $$("input[name=redes]").forEach((i) => i.addEventListener("change", () => guarda({ redes: $$("input[name=redes]:checked").map((x) => x.value) })));
-    $("#pAutor").addEventListener("change", (e) => guarda({ autor: e.target.value }));
-    $("#aTarea").addEventListener("click", () => {
-      const tid = crear("tareas", { titulo: doc.titulo || "Tarea", descripcion: doc.cuerpo || "", estado: "pendiente", asignados: [yoId], partidoId: doc.partidoId || "", ideaId: id });
-      guarda({ estado: doc.estado === "idea" ? "aprobada" : doc.estado, tareaId: tid }); location.hash = `#/tarea/${tid}`;
-    });
-  }
+  app.innerHTML = `<form class="pagina editor" id="fEd" novalidate>
+    <h1>${esNuevo ? `Nueva ${nombre}` : `Editar ${nombre}`}</h1>
+    <label class="f">Título<input class="inp inp-grande" id="tit" value="${esc(b.titulo || "")}" placeholder="${esTarea ? "¿Qué hay que hacer?" : "¿Cuál es la idea?"}" autocomplete="off"></label>
+    ${esTarea ? `
+      <div class="f"><span>¿Quién se encarga?</span>${selPersonas("asig", b.asignados || [])}</div>
+      <div class="f"><span>¿Para cuándo?</span><div id="pFecha">${campoFechaHora(b.fecha || "")}</div>
+        <button type="button" class="btn sm ghost" id="sinFecha" style="justify-self:start;padding-left:0">✕ Sin fecha</button></div>
+      <div class="dos">
+        <label class="f">Estado<select class="inp" id="pEstado">${Object.entries(ESTADOS_T).map(([k, v]) => `<option value="${k}" ${(b.estado || "pendiente") === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+        <label class="f">Prioridad<select class="inp" id="pPrio">${[["baja", "Baja"], ["normal", "Normal"], ["alta", "Alta"]].map(([k, v]) => `<option value="${k}" ${(b.prioridad || "normal") === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+      </div>`
+    : `
+      <div class="dos">
+        <label class="f">Estado<select class="inp" id="pEstado">${Object.entries(EST_I).map(([k, v]) => `<option value="${k}" ${(b.estado || "idea") === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+        <label class="f">De<select class="inp" id="pAutor"><option value="">—</option>${D.personas.map((p) => `<option value="${p.id}" ${p.id === (b.autor || b.creadoPor) ? "selected" : ""}>${esc(p.nombre)}</option>`).join("")}</select></label>
+      </div>
+      <div class="f"><span>Redes</span><div class="pick">${REDES.map((r) => `<label><input type="checkbox" name="redes" value="${r}" ${(b.redes || []).includes(r) ? "checked" : ""}>${r}</label>`).join("")}</div></div>`}
+    <label class="f">Partido relacionado<select class="inp" id="pPartido">${opcionesPartido(b.partidoId)}</select></label>
+    <label class="f">${esTarea ? "Explicación" : "Desarrollo"}<textarea class="inp cuerpo" id="cuerpo" placeholder="${esTarea ? "Qué hay que hacer, cómo, material, contactos…" : "Desarrolla la idea: formato, gancho, texto, cuándo publicarla…"}">${esc(b[campoTexto] || "")}</textarea></label>
+    ${esTarea ? `<div class="f"><div class="between"><span>Pasos</span><button type="button" class="btn sm" id="ckAdd">+ Añadir paso</button></div><div class="checklist" id="ck"></div></div>` : ""}
+    ${!esNuevo ? `<div class="pie" style="margin-top:6px">
+      ${!esTarea ? `<button type="button" class="btn sm" id="aTarea">➜ Convertir en tarea</button>` : ""}
+      ${b.ideaId && D.ideas.find((i) => i.id === b.ideaId) ? `<a class="btn sm" href="#/idea/${b.ideaId}">💡 Ver idea original</a>` : ""}
+      <button type="button" class="btn sm danger" id="borrar">Borrar ${nombre}</button>
+    </div>
+    <p class="muted small" style="margin:0">${b.creadoPor && persona(b.creadoPor) ? `Creada por ${esc(persona(b.creadoPor).nombre)}` : ""}${b.creado ? ` · ${esc(fechaCorta(b.creado.slice(0, 10)))}` : ""}</p>` : ""}
+    <div class="barra-guardar"><div class="wrap"><button type="button" class="btn" id="descartar">Descartar</button><button type="submit" class="btn pri" id="guardar">Guardar</button></div></div>
+  </form>`;
 
-  // cuerpo: vista Markdown o edición
-  const pintaCuerpo = () => {
-    $("#tEdit").textContent = editando ? "Ver" : "✏️ Editar";
-    const box = $("#cuerpoBox");
-    if (editando) {
-      box.innerHTML = `<textarea class="cuerpo" id="cuerpo" placeholder="${esTarea ? "Explica la tarea: qué, cómo, para cuándo, material…" : "Desarrolla la idea…"}&#10;&#10;Admite Markdown: # Título, **negrita**, - listas">${esc(doc[campoTexto] || "")}</textarea>`;
-      const ta = $("#cuerpo"); const guardaC = debounce(() => guarda({ [campoTexto]: ta.value }), 600);
-      const alto = () => { ta.style.height = "auto"; ta.style.height = Math.max(180, ta.scrollHeight + 4) + "px"; }; alto();
-      ta.addEventListener("input", () => { alto(); guardaC(); });
+  const f = $("#fEd");
+  prepararFechas(f);
+
+  // Lee el formulario y devuelve los datos tal como se guardarían.
+  const leer = () => {
+    const d = { titulo: $("#tit").value.trim(), estado: $("#pEstado").value, partidoId: $("#pPartido").value, [campoTexto]: $("#cuerpo").value };
+    if (esTarea) {
+      Object.assign(d, { asignados: $$("input[name=asig]:checked", f).map((x) => x.value), fecha: leeFecha($("#pFecha")), prioridad: $("#pPrio").value, checklist: b.checklist.filter((c) => c.t.trim() || c.ok).map((c) => ({ t: c.t.trim(), ok: !!c.ok })) });
     } else {
-      box.innerHTML = doc[campoTexto] ? `<div class="card md">${md(doc[campoTexto])}</div>` : `<div class="vacio">Sin texto todavía.</div>`;
+      Object.assign(d, { autor: $("#pAutor").value, redes: $$("input[name=redes]:checked", f).map((x) => x.value) });
     }
+    return d;
   };
-  $("#tEdit").addEventListener("click", () => { editando = !editando; pintaCuerpo(); });
-  pintaCuerpo();
+  const inicial = JSON.stringify(leer());
+  hayCambios = () => JSON.stringify(leer()) !== inicial;
 
-  // checklist
+  $("#sinFecha")?.addEventListener("click", () => { $$("#pFecha input").forEach((i) => { i.value = ""; i.dispatchEvent(new Event("input")); }); });
+  if (esNuevo) setTimeout(() => $("#tit").focus(), 50);
+
+  // Pasos (checklist): se editan en el borrador.
   if (esTarea) {
     const pintaCk = () => {
-      const ck = doc.checklist || [];
-      $("#ck").innerHTML = ck.map((c, i) => `<div class="ck ${c.ok ? "ok" : ""}"><input type="checkbox" data-i="${i}" ${c.ok ? "checked" : ""}><input type="text" data-t="${i}" value="${esc(c.t)}" placeholder="Paso…"><button class="btn sm ghost" data-x="${i}" aria-label="Quitar">✕</button></div>`).join("") || `<p class="muted small">Divide la tarea en pasos si hace falta.</p>`;
-      $$("[data-i]", $("#ck")).forEach((b) => b.addEventListener("change", () => {
-        ck[b.dataset.i].ok = b.checked;
-        // Estado automático según los pasos: todos → hecho; alguno → en curso.
-        const n = ck.filter((c) => c.ok).length;
-        const estado = n === ck.length ? "hecho" : n ? "curso" : doc.estado === "hecho" ? "pendiente" : doc.estado;
-        const extra = estado !== doc.estado ? { estado, ...(estado === "hecho" ? { hechoPor: yoId, hechoEn: new Date().toISOString() } : {}) } : {};
-        guarda({ checklist: ck, ...extra });
-        if (extra.estado) { $("#pEstado").value = estado; if (estado === "hecho") toast("¡Tarea completada! ✓"); }
+      $("#ck").innerHTML = b.checklist.map((c, i) => `<div class="ck ${c.ok ? "ok" : ""}"><input type="checkbox" data-i="${i}" ${c.ok ? "checked" : ""} aria-label="Hecho"><input type="text" class="inp" data-t="${i}" value="${esc(c.t)}" placeholder="Escribe el paso…"><button type="button" class="btn sm ghost" data-x="${i}" aria-label="Quitar paso">✕</button></div>`).join("") || `<p class="muted small" style="margin:4px 0 0">Si la tarea tiene varias partes, añade un paso por cada una.</p>`;
+      $$("[data-i]", $("#ck")).forEach((x) => x.addEventListener("change", () => {
+        b.checklist[x.dataset.i].ok = x.checked;
+        // Estado según los pasos: todos → hecho; alguno → en curso.
+        const n = b.checklist.filter((c) => c.ok).length; const sel = $("#pEstado");
+        sel.value = n === b.checklist.length ? "hecho" : n ? "curso" : sel.value === "hecho" ? "pendiente" : sel.value;
         pintaCk();
       }));
-      $$("[data-t]", $("#ck")).forEach((b) => b.addEventListener("input", debounce(() => { ck[b.dataset.t].t = b.value; guarda({ checklist: ck }); }, 500)));
-      $$("[data-x]", $("#ck")).forEach((b) => b.addEventListener("click", () => { ck.splice(b.dataset.x, 1); guarda({ checklist: ck }); pintaCk(); }));
+      $$("[data-t]", $("#ck")).forEach((x) => x.addEventListener("input", () => { b.checklist[x.dataset.t].t = x.value; }));
+      $$("[data-x]", $("#ck")).forEach((x) => x.addEventListener("click", () => { b.checklist.splice(x.dataset.x, 1); pintaCk(); }));
     };
-    $("#ckAdd").addEventListener("click", () => { doc.checklist = [...(doc.checklist || []), { t: "", ok: false }]; guarda({ checklist: doc.checklist }); pintaCk(); $$("[data-t]").pop()?.focus(); });
+    $("#ckAdd").addEventListener("click", () => { b.checklist.push({ t: "", ok: false }); pintaCk(); $$("[data-t]", $("#ck")).pop()?.focus(); });
     pintaCk();
   }
 
-  // IA
-  $("#iaDes")?.addEventListener("click", () => {
-    const box = $("#iaBox");
-    box.innerHTML = `<div class="ia-caja"><label class="f">¿Algo concreto? (opcional)<input class="inp" id="iaInstr" placeholder="Ej.: hazlo para Reels, con 3 opciones de copy"></label><button class="btn ia" id="iaGo">✨ Generar</button></div>`;
-    $("#iaGo").addEventListener("click", async () => {
-      const instr = $("#iaInstr").value; const pa = doc.partidoId && partido(doc.partidoId);
-      box.innerHTML = `<div class="ia-caja"><div class="eyebrow">✨ Propuesta de la IA</div><div class="md escribiendo" id="iaOut"></div><div class="row" id="iaAcc" hidden><button class="btn sm pri" id="iaAdd">Añadir al texto</button><button class="btn sm" id="iaRep">Reemplazar texto</button><button class="btn sm ghost" id="iaNo">Descartar</button></div></div>`;
-      const texto = await streamIA("/api/ia/desarrollar", { titulo: doc.titulo, texto: (doc[campoTexto] || "") + (pa ? `\n\n(Relacionado con el partido ${vsTxt(pa)}, ${pa.competicion || ""}, ${fechaCorta(pa.fecha)})` : ""), instruccion: instr, quien: yo().nombre }, $("#iaOut"));
-      $("#iaOut").classList.remove("escribiendo"); $("#iaAcc").hidden = false;
-      $("#iaAdd").addEventListener("click", () => { doc[campoTexto] = ((doc[campoTexto] || "").trim() + "\n\n" + texto).trim(); guarda({ [campoTexto]: doc[campoTexto] }); box.innerHTML = ""; editando = false; pintaCuerpo(); if (!esTarea && doc.estado === "idea") { guarda({ estado: "desarrollo" }); $("#pEstado").value = "desarrollo"; } });
-      $("#iaRep").addEventListener("click", () => { doc[campoTexto] = texto; guarda({ [campoTexto]: texto }); box.innerHTML = ""; editando = false; pintaCuerpo(); });
-      $("#iaNo").addEventListener("click", () => (box.innerHTML = ""));
-    });
+  const salir = () => { hayCambios = null; volver(`#/${col}`); };
+  f.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const d = leer();
+    if (!d.titulo) { toast("Ponle un título"); $("#tit").focus(); $("#tit").classList.add("error"); return; }
+    if (d.estado === "hecho" && original.estado !== "hecho") Object.assign(d, { hechoPor: yoId, hechoEn: new Date().toISOString() });
+    if (esNuevo) crear(col, { ...original, ...d });
+    else guardar(col, id, d);
+    toast(esNuevo ? `${esTarea ? "Tarea creada" : "Idea creada"} ✓` : "Cambios guardados ✓");
+    salir();
   });
+  $("#descartar").addEventListener("click", () => {
+    if (hayCambios() && !confirm(esNuevo ? `¿Descartar esta ${nombre}?` : "¿Descartar los cambios?")) return;
+    salir();
+  });
+  $("#tit").addEventListener("input", () => $("#tit").classList.remove("error"));
 
-  confirmarBorrado($("#borrar"), () => { borrar(col, id); location.hash = `#/${col}`; });
+  if (!esNuevo) {
+    confirmarBorrado($("#borrar"), () => { borrar(col, id); toast(`${esTarea ? "Tarea" : "Idea"} borrada`); salir(); });
+    $("#aTarea")?.addEventListener("click", () => {
+      if (hayCambios()) return toast("Guarda primero los cambios de la idea");
+      if (original.estado === "idea") guardar("ideas", id, { estado: "aprobada" });
+      hayCambios = null;
+      nuevaTarea({ titulo: original.titulo || "", descripcion: original.cuerpo || "", partidoId: original.partidoId || "", ideaId: id });
+    });
+  }
 }
 function confirmarBorrado(btn, fn) {
   btn.addEventListener("click", () => {
@@ -574,7 +603,7 @@ function vistaIdeas() {
     const EST = { idea: "Idea", desarrollo: "En desarrollo", aprobada: "Aprobada", publicada: "Publicada", descartada: "Descartada" };
     app.innerHTML = `
       <div class="between"><h1>Ideas</h1><button class="btn pri sm" id="nueva">+ Nueva idea</button></div>
-      <p class="muted small" style="margin:6px 0 0">Apunta cualquier idea de contenido y desarróllala (con la IA si quieres). Cuando esté lista, conviértela en tarea.</p>
+      <p class="muted small" style="margin:6px 0 0">Apunta cualquier idea de contenido y desarróllala. Cuando esté lista, conviértela en tarea.</p>
       <div class="chips" style="margin-top:12px">${[["activas", "Activas"], ["idea", "💡 Ideas"], ["desarrollo", "🛠️ En desarrollo"], ["aprobada", "👍 Aprobadas"], ["publicada", "✅ Publicadas"], ["todas", "Todas"]].map(([k, v]) => `<button class="chip" data-f="${k}" aria-pressed="${ideaEstado.f === k}">${v}</button>`).join("")}</div>
       <div class="stack" style="margin-top:14px">${is.map((i) => {
         const pa = i.partidoId && partido(i.partidoId); const aut = persona(i.autor || i.creadoPor);
@@ -583,77 +612,11 @@ function vistaIdeas() {
           <div class="meta" style="margin-top:6px">${(i.redes || []).map((r) => `<span class="lbl">${esc(r)}</span>`).join("")}${pa ? `<span>🏑 ${esc(pa.rival)}</span>` : ""}${aut ? av(aut) : ""}</div></a>`;
       }).join("") || `<div class="vacio">No hay ideas aquí todavía.</div>`}</div>`;
     $$("[data-f]").forEach((b) => b.addEventListener("click", () => { ideaEstado.f = b.dataset.f; ls.set("rl-ideas", ideaEstado); pinta(); }));
-    $("#nueva").addEventListener("click", () => { const id = crear("ideas", { titulo: "", estado: "idea", autor: yoId }); location.hash = `#/idea/${id}`; });
+    $("#nueva").addEventListener("click", () => nuevaIdea());
   };
   pinta();
 }
 
-// ---------- ASISTENTE (chat) ----------
-let chat = ls.get("rl-chat", []);
-let adjuntos = [];
-async function streamIA(ruta, cuerpo, destino, alTrozo) {
-  let texto = "";
-  try {
-    const r = await api(ruta, { method: "POST", body: JSON.stringify(cuerpo) });
-    if (r.status === 503) { texto = "La IA no está activada todavía: falta poner la clave ANTHROPIC_API_KEY en Netlify."; destino.innerHTML = md(texto); return texto; }
-    if (!r.ok || !r.body) throw new Error();
-    const lector = r.body.getReader(); const dec = new TextDecoder(); let pendiente = false;
-    for (;;) {
-      const { value, done } = await lector.read(); if (done) break;
-      texto += dec.decode(value, { stream: true });
-      if (!pendiente) { pendiente = true; requestAnimationFrame(() => { pendiente = false; destino.innerHTML = md(texto); alTrozo?.(); }); }
-    }
-  } catch (e) { if (e.message !== "clave") texto += "\n\n⚠️ No se pudo conectar con la IA."; }
-  destino.innerHTML = md(texto); alTrozo?.();
-  return texto;
-}
-function vistaAsistente() {
-  titulo("Asistente");
-  const SUGS = ["¿Qué tengo esta semana?", "Ideas de contenido para el próximo partido", "¿Qué tareas están sin asignar?", "Resume el estado de los patrocinadores", "Prepara un calendario de posts para la semana"];
-  app.innerHTML = `
-    ${!IA ? `<div class="aviso">La IA no está activada todavía: hay que añadir la variable <b>ANTHROPIC_API_KEY</b> en Netlify.</div>` : ""}
-    <div class="chat" id="chat"></div>
-    <div class="compositor"><div class="wrap">
-      ${chat.length ? "" : `<div class="sugs">${SUGS.map((s) => `<button class="chip" data-s="${esc(s)}">${esc(s)}</button>`).join("")}</div>`}
-      <div class="chips" id="adjs"></div>
-      <form id="fChat"><button type="button" class="adj-btn" id="bAdj" aria-label="Adjuntar archivo">📎</button><textarea id="txt" rows="1" placeholder="Pregunta lo que sea…"></textarea><button class="enviar" aria-label="Enviar">↑</button></form>
-    </div></div>`;
-  const cont = $("#chat");
-  const pintaChat = () => {
-    cont.innerHTML = chat.length ? chat.map((m) => `<div class="msg ${m.role}">${m.adj?.length ? `<div class="adj">📎 ${m.adj.map(esc).join(", ")}</div>` : ""}${m.role === "user" ? esc(m.content) : md(m.content)}</div>`).join("") + `<div class="row" style="justify-content:center"><button class="btn sm ghost" id="borrarChat">Empezar conversación nueva</button></div>`
-      : `<div class="card" style="text-align:center"><div style="font-size:34px">✨</div><h2 style="margin:6px 0">Asistente del equipo</h2><p class="muted small" style="margin:0">Conoce el calendario, las tareas, las ideas, los contactos y los archivos. Pregúntale, pídele ideas o adjunta un archivo con 📎 para que lo lea.</p></div>`;
-    $("#borrarChat")?.addEventListener("click", () => { chat = []; ls.set("rl-chat", chat); render(); });
-    window.scrollTo(0, document.body.scrollHeight);
-  };
-  const pintaAdj = () => { $("#adjs").innerHTML = adjuntos.map((a) => `<button class="chip" data-quita="${a}">📎 ${esc(D.archivos.find((x) => x.id === a)?.nombre || "archivo")} ✕</button>`).join(""); $$("[data-quita]").forEach((b) => b.addEventListener("click", () => { adjuntos = adjuntos.filter((x) => x !== b.dataset.quita); pintaAdj(); })); };
-  pintaChat(); pintaAdj();
-  const txt = $("#txt"); txt.addEventListener("input", () => { txt.style.height = "auto"; txt.style.height = txt.scrollHeight + "px"; });
-  txt.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !/iPhone|iPad|Android/.test(navigator.userAgent)) { e.preventDefault(); $("#fChat").requestSubmit(); } });
-  $$("[data-s]").forEach((b) => b.addEventListener("click", () => { txt.value = b.dataset.s; $("#fChat").requestSubmit(); }));
-  $("#bAdj").addEventListener("click", () => elegirArchivos(adjuntos, (ids) => { adjuntos = ids; pintaAdj(); }));
-  let ocupado = false;
-  $("#fChat").addEventListener("submit", async (e) => {
-    e.preventDefault(); const q = txt.value.trim(); if (!q || ocupado) return;
-    ocupado = true; txt.value = ""; txt.style.height = "auto";
-    const adjNombres = adjuntos.map((a) => D.archivos.find((x) => x.id === a)?.nombre || "archivo");
-    chat.push({ role: "user", content: q, adj: adjNombres }); pintaChat(); $(".sugs")?.remove();
-    const burbuja = document.createElement("div"); burbuja.className = "msg assistant md escribiendo"; cont.insertBefore(burbuja, cont.lastElementChild);
-    const enviados = adjuntos; adjuntos = []; pintaAdj();
-    const resp = await streamIA("/api/ia/chat", { mensajes: chat.map(({ role, content }) => ({ role, content })), archivos: enviados, quien: yo().nombre }, burbuja, () => window.scrollTo(0, document.body.scrollHeight));
-    chat.push({ role: "assistant", content: resp || "(sin respuesta)" }); chat = chat.slice(-40); ls.set("rl-chat", chat);
-    ocupado = false; pintaChat();
-  });
-}
-function elegirArchivos(sel, fn) {
-  const elegidos = new Set(sel);
-  abrirModal(`<h2>Adjuntar archivos</h2><p class="muted small" style="margin:0">La IA puede leer PDF, imágenes y textos (máx. 5 a la vez).</p>
-    <label class="btn full">⬆️ Subir uno nuevo<input type="file" id="subeAdj" hidden></label>
-    <div class="stack" id="lAdj">${D.archivos.slice().sort((a, b) => (b.creado || "").localeCompare(a.creado || "")).map((a) => `<label class="item"><span class="ico">${icono(a.tipo, a.nombre)}</span><span class="tt">${esc(a.nombre)}</span><input type="checkbox" value="${a.id}" ${elegidos.has(a.id) ? "checked" : ""} style="width:22px;height:22px;accent-color:var(--accent)"></label>`).join("") || `<div class="vacio">Aún no hay archivos.</div>`}</div>
-    <div class="pie"><button class="btn ghost" data-cerrar>Cancelar</button><button class="btn pri" id="okAdj">Adjuntar</button></div>`, (m) => {
-    $("#okAdj", m).addEventListener("click", () => { fn($$("#lAdj input:checked", m).map((i) => i.value).slice(0, 5)); cerrarModal(); });
-    $("#subeAdj", m).addEventListener("change", async (e) => { const f = e.target.files[0]; if (!f) return; const id = await subirArchivo(f); if (id) { fn([...sel, id].slice(0, 5)); cerrarModal(); } });
-  });
-}
 
 // ---------- MÁS ----------
 function vistaMas() {
@@ -689,7 +652,7 @@ function vistaPartidos() {
   ps = f === "prox" ? ps.filter((p) => !p.fecha || aFecha(p.fecha) >= ahora) : f === "jugados" ? ps.filter((p) => p.fecha && aFecha(p.fecha) < ahora).reverse() : ps.filter((p) => p.competicion === f);
   app.innerHTML = `
     <a class="btn sm ghost" href="#/mas">‹ Más</a>
-    <div class="between" style="margin-top:6px"><h1>Partidos</h1><span class="row"><button class="btn sm" id="imp">${IA ? "✨ " : ""}Importar</button><button class="btn pri sm" id="nuevo">+ Partido</button></span></div>
+    <div class="between" style="margin-top:6px"><h1>Partidos</h1><span class="row"><button class="btn sm" id="imp">Importar</button><button class="btn pri sm" id="nuevo">+ Partido</button></span></div>
     <div class="chips" style="margin-top:12px">${[["prox", "Próximos"], ["jugados", "Jugados"], ...["OK Liga", "Copa del Rey", "Champions"].map((c) => [c, c])].map(([k, v]) => `<button class="chip" data-f="${k}" aria-pressed="${f === k}">${v}</button>`).join("")}</div>
     <div class="stack" style="margin-top:14px">${ps.map((p) => `<div class="con-editar">${partidoCard(p)}<button class="btn sm editar" data-editar="${p.id}" aria-label="Editar partido">✏️</button></div>`).join("") || `<div class="vacio">No hay partidos aquí. Añádelos uno a uno o impórtalos pegando el calendario.</div>`}</div>`;
   $$("[data-editar]").forEach((x) => x.addEventListener("click", () => formPartido(partido(x.dataset.editar))));
@@ -714,30 +677,23 @@ function vistaPartido(id) {
         ${p.tv ? `<span>📺 ${esc(p.tv)}</span>` : ""}${p.resultado ? `<span>🏁 Resultado: <b>${esc(p.resultado)}</b></span>` : ""}
         ${p.notas ? `<div class="md">${md(p.notas)}</div>` : ""}
       </div>
-      <div class="row" style="margin-top:12px"><button class="btn sm" id="editar">✏️ Editar</button>${IA ? `<button class="btn sm ia" id="plan">✨ Plan de redes</button>` : ""}</div>
+      <div class="row" style="margin-top:12px"><button class="btn sm" id="editar">✏️ Editar partido</button></div>
     </div>
-    <div id="iaBox"></div>
     <div class="sec"><div class="between"><h2>Tareas del partido</h2><button class="btn sm" id="nT">+ Tarea</button></div><div class="stack">${ts.map(tareaHTML).join("") || `<div class="vacio">Sin tareas para este partido.</div>`}</div></div>
     <div class="sec"><div class="between"><h2>Ideas</h2><button class="btn sm" id="nI">+ Idea</button></div><div class="stack">${is.map((i) => `<a class="item" href="#/idea/${i.id}"><span class="ico">💡</span><span class="tt">${esc(i.titulo || "Sin título")}</span><span></span></a>`).join("") || `<div class="vacio">Sin ideas todavía.</div>`}</div></div>`;
   enganchaTareas(app);
   $("#editar").addEventListener("click", () => formPartido(p));
-  $("#nT").addEventListener("click", () => { const tid = crear("tareas", { titulo: "", estado: "pendiente", asignados: [yoId], partidoId: id, fecha: p.fecha.slice(0, 10) }); location.hash = `#/tarea/${tid}`; });
-  $("#nI").addEventListener("click", () => { const iid = crear("ideas", { titulo: "", estado: "idea", autor: yoId, partidoId: id }); location.hash = `#/idea/${iid}`; });
-  $("#plan")?.addEventListener("click", async () => {
-    const box = $("#iaBox");
-    box.innerHTML = `<div class="ia-caja sec"><div class="eyebrow">✨ Plan de redes para el partido</div><div class="md escribiendo" id="iaOut"></div><div class="row" id="iaAcc" hidden><button class="btn sm pri" id="guardaIdea">Guardar como idea</button><button class="btn sm ghost" id="iaNo">Descartar</button></div></div>`;
-    const texto = await streamIA("/api/ia/desarrollar", { titulo: `Plan de redes · ${vsTxt(p)}`, texto: `Partido ${p.casa ? "en casa" : "fuera"} de ${p.competicion || "competición"} contra ${p.rival}, ${fechaLarga(p.fecha.slice(0, 10))} ${hora(p.fecha)}${p.lugar ? ", en " + p.lugar : ""}. Haz un plan de publicaciones: previa (días antes), día de partido (antes, durante, después) y post-partido. Reparte tareas entre el equipo.`, quien: yo().nombre }, $("#iaOut"));
-    $("#iaOut").classList.remove("escribiendo"); $("#iaAcc").hidden = false;
-    $("#guardaIdea").addEventListener("click", () => { const iid = crear("ideas", { titulo: `Plan de redes · ${vsTxt(p)}`, cuerpo: texto, estado: "desarrollo", autor: yoId, partidoId: id }); location.hash = `#/idea/${iid}`; });
-    $("#iaNo").addEventListener("click", () => (box.innerHTML = ""));
-  });
+  $("#nT").addEventListener("click", () => nuevaTarea({ partidoId: id, fecha: (p.fecha || "").slice(0, 10) }));
+  $("#nI").addEventListener("click", () => nuevaIdea({ partidoId: id }));
 }
 
 // formulario genérico
 function formulario({ titulo: t, campos, datos = {}, onGuardar, onBorrar, extra = "" }) {
   const campo = (c) => {
     const v = datos[c.k] ?? c.def ?? "";
-    if (c.t === "fecha") return `<label class="f">${c.l}<span class="dos"><input class="inp" type="date" name="${c.k}__d" value="${esc(String(v).slice(0, 10))}" ${c.req ? "required" : ""}><input class="inp" type="time" name="${c.k}__h" value="${esc(hora(v))}"></span></label>`;
+    if (c.t === "fecha") return `<div class="f" style="display:grid;gap:5px;font-weight:600;font-size:14px">${c.l}<div class="dos">
+      <span class="fh"><input class="inp" type="date" name="${c.k}__d" value="${esc(String(v).slice(0, 10))}" ${c.req ? "required" : ""} aria-label="Día"><span class="ph">Elegir día</span></span>
+      <span class="fh"><input class="inp" type="time" name="${c.k}__h" value="${esc(hora(v))}" aria-label="Hora"><span class="ph">Hora</span></span></div></div>`;
     if (c.t === "textarea") return `<label class="f">${c.l}<textarea class="inp" name="${c.k}" placeholder="${esc(c.ph || "")}">${esc(v)}</textarea></label>`;
     if (c.t === "select") return `<label class="f">${c.l}<select class="inp" name="${c.k}">${c.ops.map((o) => { const [val, txt] = Array.isArray(o) ? o : [o, o]; return `<option value="${esc(val)}" ${String(v) === String(val) ? "selected" : ""}>${esc(txt)}</option>`; }).join("")}</select></label>`;
     if (c.t === "check") return `<label class="ck-lbl"><input type="checkbox" name="${c.k}" ${v ? "checked" : ""}>${c.l}</label>`;
@@ -746,6 +702,7 @@ function formulario({ titulo: t, campos, datos = {}, onGuardar, onBorrar, extra 
   };
   const filas = campos.map((c) => (Array.isArray(c) ? `<div class="dos">${c.map(campo).join("")}</div>` : campo(c))).join("");
   abrirModal(`<form id="fGen" class="stack"><h2>${t}</h2>${filas}${extra}<div class="pie">${onBorrar ? `<button type="button" class="btn danger" id="fBorrar">Borrar</button>` : "<span></span>"}<span class="row"><button type="button" class="btn ghost" data-cerrar>Cancelar</button><button class="btn pri">Guardar</button></span></div></form>`, (m) => {
+    prepararFechas(m);
     $("#fGen", m).addEventListener("submit", (e) => {
       e.preventDefault(); const fd = new FormData(e.target); const out = {};
       for (const c of campos.flat()) {
@@ -820,31 +777,21 @@ function partidoExistente(x) {
     return (p.fecha || "").slice(0, 10) === (x.fecha || "").slice(0, 10);
   });
 }
-async function leerImportacion(cuerpo) {
-  const r = await api("/api/ia/importar", { method: "POST", body: JSON.stringify(cuerpo) });
-  if (r.status === 422) { const j = await r.json().catch(() => ({})); throw new Error(j.detalle ? `No se pudo abrir la página (${j.detalle}). Copia el calendario y pégalo.` : "No se pudo leer"); }
-  if (!r.ok) throw new Error("No se pudo analizar");
-  const txt = await r.text();
-  const ini = txt.indexOf("{"); const fin = txt.lastIndexOf("}");
-  if (ini < 0) throw new Error(txt.replace(/[_*⚠️]/g, "").trim() || "Respuesta vacía");
-  return JSON.parse(txt.slice(ini, fin + 1)).partidos || [];
-}
+
 function importarPartidos() {
   abrirModal(`<h2>Importar partidos</h2>
     <div class="row"><button class="btn sm" id="impOK">🏑 OK Liga 2026/27</button><button class="btn sm" id="impCH">⭐ Champions 2026/27</button></div>
-    ${IA ? `<div class="stack"><label class="f">O pega un calendario en texto<textarea class="inp" id="impTxt" style="min-height:110px" placeholder="Copiado a mano de una web, un PDF, un WhatsApp…"></textarea></label>
-      <span class="muted small">Si cambian horarios, vuelve a pegarlo: los partidos que ya estén se actualizan en vez de duplicarse.</span></div>`
-    : `<p class="muted small" style="margin:0">Sin IA: una línea por partido con el formato <code>2026-12-06 18:00; Rival; casa|fuera; Competición; Lugar</code>.</p><textarea class="inp" id="impTxt" style="min-height:180px"></textarea>`}
+    <label class="f">O pega partidos, uno por línea<textarea class="inp" id="impTxt" style="min-height:120px" placeholder="2026-12-06 18:00; Reus; casa; OK Liga; Riazor"></textarea></label>
+    <span class="muted small">Formato: <code>fecha hora; rival; casa o fuera; competición; lugar</code>. Los partidos que ya estén se actualizan en vez de duplicarse. Para cambiar un solo partido, usa su ✏️.</span>
     <div id="impPrev"></div>
-    <div class="pie"><button class="btn ghost" data-cerrar>Cancelar</button><button class="btn pri" id="impGo">${IA ? "✨ Analizar" : "Analizar"}</button></div>`, (m) => {
+    <div class="pie"><button class="btn ghost" data-cerrar>Cancelar</button><button class="btn pri" id="impGo">Revisar</button></div>`, (m) => {
     let encontrados = [];
     const b = $("#impGo", m);
     const analizar = async (cuerpo, etiqueta) => {
       b.disabled = true;
-      $("#impPrev", m).innerHTML = `<div class="vacio escribiendo">${esc(etiqueta)}: leyendo el calendario (puede tardar un poco)</div>`;
+      $("#impPrev", m).innerHTML = `<div class="vacio">${esc(etiqueta)}…</div>`;
       try {
         if (cuerpo.lista) encontrados = cuerpo.lista.map((x) => ({ ...x }));
-        else if (IA) encontrados = await leerImportacion(cuerpo);
         else encontrados = cuerpo.texto.split("\n").map((l) => l.split(";").map((x) => x.trim())).filter((c) => c.length >= 3).map(([f, rival, cf, competicion = "OK Liga", lugar = ""]) => ({ fecha: f.replace(" ", "T"), rival, casa: /casa/i.test(cf), competicion, lugar: lugar || (/casa/i.test(cf) ? "Pazo dos Deportes de Riazor, A Coruña" : ""), jornada: "" }));
       } catch (e) { encontrados = []; toast(e.message || "No se pudo analizar", 5000); }
       b.disabled = false;
@@ -856,7 +803,7 @@ function importarPartidos() {
         return `<label class="item"><input type="checkbox" id="imp${i}" ${!ex || cambia ? "checked" : ""} style="width:22px;height:22px;accent-color:var(--accent)"><span><span class="tt">${esc(vsTxt(x))}${x.resultado ? ` · ${esc(x.resultado)}` : ""}</span><br><span class="muted small">${esc(fechaCorta(x.fecha) || "Fecha por confirmar")} · ${esc(x.competicion)}${x.jornada ? " · " + esc(x.jornada) : ""}</span><br><span class="small" style="color:${!ex ? "var(--accent)" : cambia ? "var(--warn)" : "var(--muted)"}">${esc(nota)}</span></span><span></span></label>`;
       });
       $("#impPrev", m).innerHTML = encontrados.length ? `<div class="stack"><b>${encontrados.length} partidos encontrados</b>${filas.join("")}</div>` : `<div class="vacio">No he encontrado partidos.</div>`;
-      b.textContent = encontrados.length ? "Guardar los marcados" : "✨ Analizar";
+      b.textContent = encontrados.length ? "Guardar los marcados" : "Revisar";
     };
     $("#impOK", m).addEventListener("click", () => { encontrados = []; analizar({ lista: OKLIGA_2627 }, "OK Liga"); });
     $("#impCH", m).addEventListener("click", () => { encontrados = []; analizar({ lista: CHAMPIONS_2627 }, "Champions"); });
@@ -989,14 +936,13 @@ function vistaArchivos() {
   const as = D.archivos.slice().sort((a, b) => (b.creado || "").localeCompare(a.creado || "")).filter((a) => !q || [a.nombre, a.notas].join(" ").toLowerCase().includes(q));
   app.innerHTML = `<a class="btn sm ghost" href="#/mas">‹ Más</a>
     <div class="between" style="margin-top:6px"><h1>Archivos</h1><label class="btn pri sm">⬆️ Subir<input type="file" id="sube" multiple hidden></label></div>
-    <p class="muted small">Dosieres, logos, fotos, contratos… (máx. 5 MB cada uno). La IA puede leer PDF, imágenes y textos.</p>
+    <p class="muted small">Dosieres, logos, fotos, contratos… (máx. 5 MB cada uno).</p>
     <input class="inp" id="busca" placeholder="Buscar…" value="${esc(vistaArchivos._q || "")}">
     <div class="stack" style="margin-top:12px">${as.map((a) => `<div class="item"><span class="ico">${icono(a.tipo, a.nombre)}</span>
       <a href="/api/archivo?id=${a.id}&k=${encodeURIComponent(clave)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none;min-width:0"><span class="tt">${esc(a.nombre)}</span><br><span class="muted small">${tamano(a.tam || 0)} · ${esc(fechaCorta((a.creado || "").slice(0, 10)))}${persona(a.subidoPor) ? " · " + esc(persona(a.subidoPor).nombre) : ""}</span>${a.notas ? `<br><span class="small">${esc(a.notas)}</span>` : ""}</a>
-      <span class="row" style="flex-wrap:nowrap">${IA ? `<button class="btn sm" data-preg="${a.id}" aria-label="Preguntar a la IA">✨</button>` : ""}<button class="btn sm" data-ed="${a.id}" aria-label="Editar">✏️</button></span></div>`).join("") || `<div class="vacio">Aún no hay archivos.</div>`}</div>`;
+      <button class="btn sm" data-ed="${a.id}" aria-label="Editar">✏️</button></div>`).join("") || `<div class="vacio">Aún no hay archivos.</div>`}</div>`;
   $("#sube").addEventListener("change", async (e) => { for (const f of e.target.files) await subirArchivo(f); render(); });
   $("#busca").addEventListener("input", debounce((e) => { vistaArchivos._q = e.target.value; render(); setTimeout(() => { const i = $("#busca"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }); }, 350));
-  $$("[data-preg]").forEach((b) => b.addEventListener("click", () => { adjuntos = [b.dataset.preg]; location.hash = "#/asistente"; }));
   $$("[data-ed]").forEach((b) => b.addEventListener("click", () => {
     const a = D.archivos.find((x) => x.id === b.dataset.ed);
     formulario({ titulo: "Archivo", datos: a, campos: [{ k: "nombre", l: "Nombre", req: true }, { k: "notas", l: "Notas", t: "textarea" }], onGuardar: (o) => guardar("archivos", a.id, o), onBorrar: () => borrar("archivos", a.id) });
@@ -1086,7 +1032,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#mod
   let oculto = 0;
   document.addEventListener("visibilitychange", async () => {
     if (document.hidden) { oculto = Date.now(); return; }
-    if (clave && D._cargado && Date.now() - oculto > 60000 && $("#modal").hidden && !document.activeElement?.matches("input,textarea")) { try { await cargar(); render(); } catch {} }
+    if (clave && D._cargado && Date.now() - oculto > 60000 && $("#modal").hidden && !hayCambios && !document.activeElement?.matches("input,textarea")) { try { await cargar(); render(); } catch {} }
   });
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 })();
